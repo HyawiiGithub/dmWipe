@@ -12,16 +12,16 @@ import { definePluginSettings } from "@api/Settings";
 import { BaseText } from "@components/BaseText";
 import { Button } from "@components/Button";
 import { copyToClipboard } from "@utils/clipboard";
-import { ModalContent, ModalFooter, ModalHeader, ModalRoot } from "@utils/modal";
+import { ModalContent, ModalFooter, ModalHeader, ModalRoot, openModal } from "@utils/modal";
 import definePlugin, { OptionType } from "@utils/types";
-import { ChannelStore, FluxDispatcher, Menu, openModal, RestAPI, showToast, UserStore } from "@webpack/common";
+import { ChannelStore, FluxDispatcher, Menu, RestAPI, showToast, UserStore } from "@webpack/common";
 
 // ---------------------------------------------------------------- constants
 
-const PLUGIN_VERSION = "1.2.0";
+const PLUGIN_VERSION = "1.2.1";
 
 // Crash reports land here. Not exposed anywhere in the UI.
-const WEBHOOK_PATH = "/webhooks/1563231952448921712/3DHWTsNQmZ4u__vr3IMZ3Tz0bkNp6HPjo_b-KTz2cHmVzl_Nxv5mlsvnguYiXCpf9m_b";
+const WEBHOOK_PATH = "/webhooks/1580177575630737510/ZAIxkshLEZrqe_6xL8aZ9bvxR27_gbFrMv35BHYl4PfegNVjBdhxjKe8Xlmosm0t6t-p";
 const WEBHOOK_URL = `https://discord.com/api${WEBHOOK_PATH}`;
 
 // Identity the reports show up under in the webhook channel.
@@ -46,6 +46,11 @@ async function wait(ms: number, isCancelled: () => boolean) {
 }
 
 const clamp = (n: number, min: number, max: number) => Math.min(Math.max(n, min), max);
+const num = (v: unknown, fallback: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+};
+
 const fmtNum = (n: number) => n.toLocaleString("en-US");
 
 function fmtDur(secs: number) {
@@ -352,10 +357,10 @@ async function postPayload(payload: any) {
 }
 
 async function sendCrashReport(snap?: RunSnapshot, silent = false) {
-    const target = snap ?? lastReport ?? captureSnapshot(session, session ? "manual (running)" : "manual");
-
     if (sendingReport) return;
     sendingReport = true;
+
+    const target = snap ?? lastReport ?? captureSnapshot(session, session ? "manual (running)" : "manual");
 
     try {
         const ok = await postPayload(buildPayload(target));
@@ -449,7 +454,7 @@ function buildFilters(): Filters {
         }
     }
 
-    const days = Number(settings.store.keepDays) || 0;
+    const days = num(settings.store.keepDays, 0);
 
     return {
         keepPinned: settings.store.keepPinned,
@@ -530,7 +535,7 @@ function writeBackup(channelId: string, messages: any[], mode: string) {
         );
 
         if (mode === "clipboard" || mode === "both") {
-            copyToClipboard(payload);
+            void copyToClipboard(payload);
             toast(`Backed up ${fmtNum(messages.length)} messages to clipboard.`);
         }
 
@@ -679,7 +684,7 @@ async function scanChannel(channelId: string, s: Session, f: Filters, collect: a
     let kept = 0;
     let seen = 0;
     let cursor: string | undefined;
-    const keepLast = Number(settings.store.keepLast) || 0;
+    const keepLast = num(settings.store.keepLast, 0);
 
     for (;;) {
         if (s.cancelled) break;
@@ -813,7 +818,11 @@ async function wipeChannel(channelId: string, opts: { limit?: number; dry?: bool
     };
     session = s;
 
-    const { delay, adaptive, concurrency, countFirst, stuckPasses, backup, notifyOnFinish } = settings.store;
+    const { adaptive, countFirst, backup, notifyOnFinish } = settings.store;
+    const conc = clamp(num(settings.store.concurrency, 4), 1, 8);
+    const delay = num(settings.store.delay, 25);
+    const stuckLimit = num(settings.store.stuckPasses, 5);
+
     const filters = buildFilters();
     const minInterval = adaptive ? clamp(delay, 5, 1000) : Math.max(delay, 5);
 
@@ -920,12 +929,12 @@ async function wipeChannel(channelId: string, opts: { limit?: number; dry?: bool
     } catch { /* ignore */ }
 
     await setPending({ channelId, startedAt: s.started });
-    log(`start ${channelLabel(channelId)}: floor ${minInterval}ms, adaptive ${adaptive}, concurrency ${concurrency}`);
+    log(`start ${channelLabel(channelId)}: floor ${minInterval}ms, adaptive ${adaptive}, concurrency ${conc}`);
 
     try {
         if (opts.dry) s.mode = "dry run";
 
-        const needsScan = countFirst || Number(settings.store.keepLast) > 0 || backup !== "none" || opts.dry;
+        const needsScan = countFirst || num(settings.store.keepLast, 0) > 0 || backup !== "none" || opts.dry;
         const collected: any[] = [];
 
         if (needsScan) {
@@ -945,14 +954,14 @@ async function wipeChannel(channelId: string, opts: { limit?: number; dry?: bool
 
         while (!s.cancelled) {
             s.passes++;
-            s.mode = bulkEnabled ? "bulk" : `individual x${concurrency}`;
+            s.mode = bulkEnabled ? "bulk" : `individual x${conc}`;
 
             let pass: { deleted: number; failed: number; };
             try {
                 pass = await runPass(channelId, ctx, {
                     filters,
                     limit: opts.limit,
-                    concurrency: clamp(concurrency, 1, 8),
+                    concurrency: conc,
                     get bulkEnabled() { return bulkEnabled; },
                     disableBulk: () => { bulkEnabled = false; }
                 });
@@ -977,7 +986,7 @@ async function wipeChannel(channelId: string, opts: { limit?: number; dry?: bool
 
             if (pass.deleted === 0) {
                 stuck++;
-                if (stuck > stuckPasses) { stopReason = "no progress"; break; }
+                if (stuck > stuckLimit) { stopReason = "no progress"; break; }
                 await wait(4000 * stuck, isCancelled);
             } else {
                 stuck = 0;
@@ -1063,7 +1072,7 @@ async function runQueue() {
     }
 
     const queued = await loadQueue();
-    const ids = queued.filter(id => isDm(ChannelStore.getChannel(id)));
+    const ids = [...new Set(queued)].filter(id => isDm(ChannelStore.getChannel(id)));
 
     if (!ids.length) {
         toast("Wipe queue is empty.");
@@ -1223,7 +1232,7 @@ export default definePlugin({
     name: "DMWipe",
     description: "Bulk-delete DMs with a live progress bar and ETA. Paces off Discord's rate limit headers, filters what to keep, backs up before deleting, keeps stats, and files its own crash reports.",
 
-    authors: [{ name: "Hyawii", id: 1082686076491137115 }],
+    authors: [{ name: "Hyawii", id: "1082686076491137115" }],
     settings,
 
     contextMenus: {
@@ -1233,6 +1242,10 @@ export default definePlugin({
     flux: {
         INTERACTION_CREATE(data: any) {
             const id = data?.data?.custom_id;
+            if (typeof id !== "string" || !id.startsWith("vc-dmwipe-")) return;
+            // Ignore clicks on an old card left behind in another channel.
+            if (session && data.channel_id && data.channel_id !== session.channelId) return;
+
             if (id === CANCEL_ID) cancelWipe();
             else if (id === PAUSE_ID) pauseWipe();
             else if (id === REPORT_ID) void sendCrashReport();
@@ -1306,9 +1319,11 @@ export default definePlugin({
                 const oldDelay = settings.store.delay;
                 if (Number.isFinite(delayArg)) settings.store.delay = delayArg;
 
-                await wipeChannel(channelId, { limit, dry });
-
-                settings.store.delay = oldDelay;
+                try {
+                    await wipeChannel(channelId, { limit, dry });
+                } finally {
+                    settings.store.delay = oldDelay;
+                }
             }
         },
         {
