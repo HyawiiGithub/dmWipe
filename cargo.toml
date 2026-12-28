@@ -1,0 +1,11 @@
+[package]
+name              = "dmWipe"
+version           = "1.0.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+raven-sdk = { workspace = true }
