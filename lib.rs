@@ -4,7 +4,7 @@
 //! Filters keep what should stay, a dry run counts without deleting, and the
 //! card pauses or cancels at any point.
 //!
-//! Nothing leaves the client: no webhook, no report endpoint, no third party.
+
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
