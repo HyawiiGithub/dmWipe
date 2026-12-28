@@ -1,4 +1,4 @@
-//! Mass DM deleter.
+//! dmWipe: mass DM deleter.
 //!
 //! Wipes a DM or group DM newest first, paced to the channel's delete bucket.
 //! Filters keep what should stay, a dry run counts without deleting, and the
@@ -29,6 +29,8 @@ const PAGE: u32 = 100;
 /// Roughly one host turn, so a delay in milliseconds becomes a tick count.
 const TICK_MS: f64 = 16.0;
 const MAX_BACKOFF_MS: f64 = 12_000.0;
+/// Consecutive failures on one id before it is given up on.
+const MAX_RETRIES: u32 = 6;
 
 mod json {
    pub enum Json {
@@ -260,70 +262,70 @@ struct Options {
       description = "Milliseconds between requests. A floor, not a fixed speed",
       default = 250.0
    )]
-   delay:             f64,
+   delay:            f64,
    #[setting(
       key = "dryRun",
       title = "Dry run",
-      description = "Count what would go and delete nothing",
+      description = "Count what would go and delete nothing, from every entry point",
       default = false
    )]
-   dry_run:           bool,
+   dry_run:          bool,
    #[setting(
       key = "keepPinned",
       title = "Keep pinned",
       description = "Leave pinned messages alone",
       default = true
    )]
-   keep_pinned:       bool,
+   keep_pinned:      bool,
    #[setting(
       key = "keepLast",
       title = "Keep newest",
       description = "Leave the newest N messages. 0 keeps none",
       default = 0.0
    )]
-   keep_last:         f64,
+   keep_last:        f64,
    #[setting(
       key = "keepLinks",
       title = "Keep links",
       description = "Keep messages containing a link",
       default = false
    )]
-   keep_links:        bool,
+   keep_links:       bool,
    #[setting(
       key = "keepAttachments",
       title = "Keep attachments",
       description = "Keep messages with attachments",
       default = true
    )]
-   keep_attachments:  bool,
+   keep_attachments: bool,
    #[setting(
       key = "keepReactions",
       title = "Keep reactions",
       description = "Keep messages that have reactions",
       default = false
    )]
-   keep_reactions:    bool,
+   keep_reactions:   bool,
    #[setting(
       key = "keepBots",
       title = "Keep bots",
       description = "Keep messages sent by bots and webhooks",
       default = true
    )]
-   keep_bots:         bool,
+   keep_bots:        bool,
    #[setting(
       key = "keepText",
       title = "Keep matching text",
       description = "Case-insensitive substring to keep. Empty keeps nothing",
       default = ""
    )]
-   keep_text:         String,
+   keep_text:        String,
    #[setting(
       key = "backup",
       title = "Backup",
-      description = "Copy the raw messages to the clipboard before deleting",
+      description = "Copy the raw messages to the clipboard once the run ends",
       default = Backup::Off
    )]
-   backup:            Backup,
+   backup:           Backup,
 }
 
 struct Filters {
@@ -359,7 +361,12 @@ impl Filters {
       if self.reactions && message.count("reactions") > 0 {
          return true;
       }
-      if self.bots && message.get("author").and_then(|author| author.flag("bot")) == Some(true) {
+      if self.bots
+         && message
+            .get("author")
+            .and_then(|author| author.flag("bot"))
+            == Some(true)
+      {
          return true;
       }
       if self.links
@@ -410,6 +417,7 @@ struct Run {
    failed:       u64,
    kept:         u64,
    ticks:        u32,
+   retries:      u32,
    pass:         u32,
    pass_deleted: u64,
    empty_passes: u32,
@@ -441,6 +449,20 @@ thread_local! {
 
 fn ticks_for(ms: f64) -> u32 {
    (ms / TICK_MS).round().max(1.0) as u32
+}
+
+fn backoff(run: &mut Run, seconds: Option<f64>) {
+   let ms = match seconds {
+      Some(seconds) => {
+         run.retries = 0;
+         seconds * 1000.0
+      }
+      None => {
+         run.retries = (run.retries + 1).min(MAX_RETRIES);
+         1000.0 * 2f64.powi(run.retries as i32)
+      }
+   };
+   run.ticks = ticks_for(ms.min(MAX_BACKOFF_MS));
 }
 
 fn line(text: String) -> Node {
@@ -537,17 +559,17 @@ fn build_card() -> Option<Card> {
 fn mount(card: &mut Card) {
    let header = detail("newest first · Discord paced".to_owned());
    let panel = FloatingPanel {
-      at:             None,
-      minimized:      false,
-      drag_anywhere:  true,
-      minimizable:    true,
-      closable:       false,
-      max_height:     PanelHeight::Fit,
-      width:          PanelWidth::Standard,
-      min_width:      None,
-      max_width:      None,
+      at:            None,
+      minimized:     false,
+      drag_anywhere: true,
+      minimizable:   true,
+      closable:      false,
+      max_height:    PanelHeight::Fit,
+      width:         PanelWidth::Standard,
+      min_width:     None,
+      max_width:     None,
    };
-   match ui::open_floating_panel("DM Wipe", &panel, &card.root, Some(&header)) {
+   match ui::open_floating_panel("dmWipe", &panel, &card.root, Some(&header)) {
       Ok(mounted) => card.mounted = Some(mounted),
       Err(err) => write(
          Level::Warn,
@@ -589,9 +611,26 @@ fn refresh(run: &Run) {
    }));
 }
 
-fn backoff(run: &mut Run, seconds: Option<f64>) {
-   let ms = (seconds.unwrap_or(2.0) * 1000.0).min(MAX_BACKOFF_MS);
-   run.ticks = ticks_for(ms);
+fn refresh_state() {
+   STATE.with_borrow(|state| {
+      if let Some(run) = &state.run {
+         refresh(run);
+      }
+   });
+}
+
+fn settle() {
+   let drained = STATE.with_borrow(|state| {
+      state
+         .run
+         .as_ref()
+         .is_some_and(|run| run.queue.is_empty() && run.scanned)
+   });
+   if drained {
+      end_pass();
+   } else {
+      refresh_state();
+   }
 }
 
 async fn start(channel: u64, dry: bool) {
@@ -601,6 +640,7 @@ async fn start(channel: u64, dry: bool) {
       return;
    }
    let options = Options::load();
+   let dry = dry || options.dry_run;
    let filters = Filters::from(&options);
    let ticks = ticks_for(options.delay.max(0.0));
    let Some(mut card) = build_card() else {
@@ -621,6 +661,7 @@ async fn start(channel: u64, dry: bool) {
          failed: 0,
          kept: 0,
          ticks,
+         retries: 0,
          pass: 1,
          pass_deleted: 0,
          empty_passes: 0,
@@ -635,14 +676,6 @@ async fn start(channel: u64, dry: bool) {
    });
    refresh_state();
    defer(Tag::Step.into(), 0);
-}
-
-fn refresh_state() {
-   STATE.with_borrow(|state| {
-      if let Some(run) = &state.run {
-         refresh(run);
-      }
-   });
 }
 
 fn finish(reason: &str) {
@@ -701,8 +734,8 @@ fn finish(reason: &str) {
       ui::copy(&format!("[{inner}]"));
    }
 
-   ui::notify("DM Wipe", Some(&summary), false);
-   ui::toast(&format!("DM Wipe: {reason}"));
+   ui::notify("dmWipe", Some(&summary), false);
+   ui::toast(&format!("dmWipe: {reason}"));
    STATE.with_borrow_mut(|state| state.summary = Some(summary));
 }
 
@@ -734,7 +767,6 @@ async fn scan() {
       }
       Ok(response) if matches!(response.status, 401 | 403 | 404) => {
          finish("cannot read this channel");
-         return;
       }
       Ok(_) => STATE.with_borrow_mut(|state| {
          if let Some(run) = state.run.as_mut() {
@@ -765,7 +797,6 @@ fn apply_page(body: &str) {
       .next_back()
       .map(str::to_owned);
 
-   let mut progressed = false;
    STATE.with_borrow_mut(|state| {
       let Some(run) = state.run.as_mut() else { return };
       for item in &items {
@@ -787,27 +818,24 @@ fn apply_page(body: &str) {
       if short {
          run.scanned = true;
       }
-      progressed = true;
+      if !body.is_empty() {
+         run.pages.push(body.trim().to_owned());
+      }
    });
 
-   if progressed && !body.is_empty() {
-      STATE.with_borrow_mut(|state| {
-         if let Some(run) = state.run.as_mut() {
-            run.pages.push(body.trim().to_owned());
-         }
-      });
-   }
-
-   let drained = STATE.with_borrow(|state| {
+   let (drained, dry_done) = STATE.with_borrow(|state| {
       state
          .run
          .as_ref()
-         .is_some_and(|run| run.queue.is_empty() && run.scanned)
+         .map(|run| (run.queue.is_empty() && run.scanned, run.dry && run.scanned))
+         .unwrap_or((false, false))
    });
-   if drained {
+   refresh_state();
+   if dry_done {
+      finish("all messages gone");
+   } else if drained {
       end_pass();
    }
-   refresh_state();
 }
 
 fn end_pass() {
@@ -837,22 +865,78 @@ fn end_pass() {
 }
 
 async fn delete() {
-   let (channel, front, dry) = STATE.with_borrow(|state| {
-      state.run.as_ref().map(|run| {
+   let (channel, ids, pass, bulk) = STATE.with_borrow(|state| {
+      state.run.as_ref().map_or((0, Vec::new(), 0, false), |run| {
          (
             run.channel,
-            run.queue.front().cloned(),
-            run.dry,
+            run.queue
+               .iter()
+               .take(PAGE as usize)
+               .cloned()
+               .collect::<Vec<_>>(),
+            run.pass,
+            run.bulk,
          )
       })
-   })
-   .unwrap_or((0, None, false));
-   let Some(id) = front else {
+   });
+   if ids.is_empty() {
       end_pass();
       return;
-   };
-   let _ = dry;
+   }
 
+   if bulk && pass == 1 && ids.len() >= 2 {
+      let list = ids
+         .iter()
+         .map(|id| format!("\"{id}\""))
+         .collect::<Vec<_>>()
+         .join(",");
+      let response = discord_write::send(&Write {
+         method: WriteMethod::Post,
+         path:   format!("/channels/{channel}/messages/bulk-delete"),
+         body:   Some(format!("{{\"messages\":[{list}]}}")),
+      })
+      .await;
+
+      match response {
+         Ok(response) if matches!(response.status, 200 | 204) => {
+            let count = ids.len() as u64;
+            STATE.with_borrow_mut(|state| {
+               if let Some(run) = state.run.as_mut() {
+                  run.queue.drain(..ids.len());
+                  run.deleted += count;
+                  run.pass_deleted += count;
+                  run.retries = 0;
+                  run.ticks = ticks_for(Options::load().delay.max(0.0));
+               }
+            });
+            settle();
+            return;
+         }
+         Ok(response) if matches!(response.status, 400 | 403 | 404) => {
+            STATE.with_borrow_mut(|state| {
+               if let Some(run) = state.run.as_mut() {
+                  run.bulk = false;
+                  run.ticks = ticks_for(Options::load().delay.max(0.0));
+               }
+            });
+            settle();
+            return;
+         }
+         Ok(response) if response.status == 429 => {
+            let wait = json::parse(&response.body).and_then(|body| body.seconds("retry_after"));
+            STATE.with_borrow_mut(|state| {
+               if let Some(run) = state.run.as_mut() {
+                  backoff(run, wait);
+               }
+            });
+            settle();
+            return;
+         }
+         _ => {}
+      }
+   }
+
+   let id = &ids[0];
    let response = discord_write::send(&Write {
       method: WriteMethod::Delete,
       path:   format!("/channels/{channel}/messages/{id}"),
@@ -868,6 +952,7 @@ async fn delete() {
                   run.queue.pop_front();
                   run.deleted += 1;
                   run.pass_deleted += 1;
+                  run.retries = 0;
                   run.ticks = ticks_for(Options::load().delay.max(0.0));
                }
             });
@@ -885,6 +970,7 @@ async fn delete() {
                if let Some(run) = state.run.as_mut() {
                   run.queue.pop_front();
                   run.failed += 1;
+                  run.retries = 0;
                   run.ticks = ticks_for(Options::load().delay.max(0.0));
                }
             });
@@ -892,8 +978,13 @@ async fn delete() {
          _ => {
             STATE.with_borrow_mut(|state| {
                if let Some(run) = state.run.as_mut() {
-                  run.queue.pop_front();
-                  run.failed += 1;
+                  if run.retries >= MAX_RETRIES {
+                     run.queue.pop_front();
+                     run.failed += 1;
+                     run.retries = 0;
+                  } else {
+                     backoff(run, None);
+                  }
                }
             });
          }
@@ -908,17 +999,7 @@ async fn delete() {
       }
    }
 
-   let drained = STATE.with_borrow(|state| {
-      state
-         .run
-         .as_ref()
-         .is_some_and(|run| run.queue.is_empty() && run.scanned)
-   });
-   if drained {
-      end_pass();
-   } else {
-      refresh_state();
-   }
+   settle();
 }
 
 async fn step() {
@@ -1028,7 +1109,7 @@ fn rows() {
    let _ = ui::add_menu_action(Tag::MenuDryRun.into(), MenuTarget::Channel, dry);
 }
 
-fn count_reason() -> String {
+fn last_summary() -> String {
    STATE.with_borrow(|state| {
       state
          .summary
@@ -1037,17 +1118,17 @@ fn count_reason() -> String {
    })
 }
 
-struct MassDmDeleter;
+struct DmWipe;
 
 #[raven_sdk::plugin(
    platform: "desktop",
    grants: [discord_write],
    settings: Options,
    description: "Deletes every message in a DM or group DM, with a live progress card, filters and a dry run",
-   version: "1.0.0",
+   version: "1.2.0",
    author: "Hyawii",
 )]
-impl Plugin for MassDmDeleter {
+impl Plugin for DmWipe {
    async fn init() -> Result<(), String> {
       let wipe = commands::register(
          Tag::CommandWipe.into(),
@@ -1094,8 +1175,10 @@ impl Plugin for MassDmDeleter {
    }
 
    fn menu_action_visible(tag: Tag, target: MenuTarget, _id: u64) -> bool {
-      matches!(tag, Tag::MenuWipe | Tag::MenuDryRun | Tag::MenuPause | Tag::MenuCancel)
-         && target == MenuTarget::Channel
+      matches!(
+         tag,
+         Tag::MenuWipe | Tag::MenuDryRun | Tag::MenuPause | Tag::MenuCancel
+      ) && target == MenuTarget::Channel
    }
 
    async fn menu_action(tag: Tag, _child: Option<u32>, _target: MenuTarget, id: u64) {
@@ -1126,7 +1209,7 @@ impl Plugin for MassDmDeleter {
                "Wipe started".to_owned()
             })
          }
-         Tag::CommandStats => Outcome::Reply(count_reason()),
+         Tag::CommandStats => Outcome::Reply(last_summary()),
          _ => Outcome::None,
       }
    }
